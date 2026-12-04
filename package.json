@@ -1,13 +1,16 @@
 {
-  "name": "saap-sidi-server",
-  "version": "1.0.0",
-  "private": true,
+  "name": "saap-sidi-fun-zone-backend",
+  "version": "2.0.0",
+  "description": "Socket.io server for Saap Sidi Fun Zone (classic rooms + Snake Run online)",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
+  "engines": {
+    "node": ">=18"
+  },
   "dependencies": {
-    "express": "^4.18.2",
-    "socket.io": "^4.7.2"
+    "express": "^4.19.2",
+    "socket.io": "^4.7.5"
   }
 }
