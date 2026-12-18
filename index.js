@@ -727,6 +727,22 @@ io.on("connection", (socket) => {
     io.to(roomId).emit(E.SYNC_POSITIONS, { positions: room.players.map((pl) => pl.pos) });
   });
 
+  /* ---------- VOICE CHAT (Saap Sidi Online) ----------
+   * The voice goes phone-to-phone (WebRTC). The server only passes the small setup messages
+   * (offer / answer / ready / bye) between two players of the SAME room.
+   * App: aigames/saapsidi/net/SsVoice.kt
+   */
+  socket.on("voice_signal", (raw) => {
+    const { to, data } = readPayload(raw);
+    if (typeof to !== "string" || !data || typeof data !== "object") return;
+    if (JSON.stringify(data).length > 20000) return; // an offer is ~3 KB
+    const together = Object.values(rooms).some(
+      (r) => r.players.some((pl) => pl.id === socket.id) && r.players.some((pl) => pl.id === to)
+    );
+    if (!together) return;
+    io.to(to).emit("voice_signal", { from: socket.id, data });
+  });
+
   /* ---------- LEAVE ROOM (back button / exit) ---------- */
   socket.on(E.LEAVE_ROOM, (raw) => {
     const { roomId } = readPayload(raw);
