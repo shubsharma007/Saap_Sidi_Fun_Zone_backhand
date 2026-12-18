@@ -1,9 +1,10 @@
 /**
  * ============================================================================
- *  Saap Sidi Fun Zone — online server (EK hi file wala version)
+ *  AI Games (ex Saap Sidi Fun Zone) — online server (EK hi file wala version)
  * ============================================================================
  *
  *  Is file ke hisse (upar se neeche):
+ *    0. LIMITS         — server kitne players / rooms sambhal sakta hai (NAYA)
  *    1. SETUP          — express + socket.io + PORT
  *    2. EVENT NAMES    — saare socket events ke naam
  *    3. BOARDS         — Snake Run ke 5 boards (app ke SnakeRunBoards.kt ki copy)
@@ -11,6 +12,7 @@
  *    5. ROOMS          — rooms memory me rakhna
  *    6. HELPERS        — room list / player list bhejna
  *    7. SOCKET EVENTS  — create / join / start / roll / leave / disconnect
+ *    9. RANN BHOOMI    — online room relay for the jetpack shooter (only forwards packets)
  *    8. START SERVER
  *
  *  Do mode:
@@ -20,6 +22,25 @@
  *                           phone move_complete bhejta hai. Purane users ka game nahi tootega.
  * ============================================================================
  */
+
+/* ============================================================================
+ * 0. LIMITS (NAYA)
+ *
+ *  Free server (Render) ki RAM / CPU kam hoti hai. Zyada log aa gaye to server
+ *  atak jaata hai aur sabka game kharab hota hai. Isliye limit:
+ *
+ *   MAX_PLAYERS  — ek saath kitne phone jud sakte hain   (Render me env var se badlo)
+ *   MAX_ROOMS    — ek saath kitne room ban sakte hain
+ *   MAX_EVENTS_PER_SEC — ek phone 1 second me kitne message bhej sakta hai (spam se bachav)
+ *
+ *  Limit poori hone par phone ko "server_full" milta hai:
+ *     { reason: "players" | "rooms", message: "...", online, limit }
+ *  App (AigServer.kt) is par "Server Full Hai!" popup dikhata hai.
+ *  Limit ke andar ho to connect hote hi "server_ok" milta hai.
+ * ========================================================================== */
+const MAX_PLAYERS = Number(process.env.MAX_PLAYERS) || 150;
+const MAX_ROOMS = Number(process.env.MAX_ROOMS) || 60;
+const MAX_EVENTS_PER_SEC = Number(process.env.MAX_EVENTS_PER_SEC) || 20;
 
 /* ============================================================================
  * 1. SETUP
@@ -32,10 +53,23 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: "*", methods: ["GET", "POST"] },
+  maxHttpBufferSize: 100 * 1024, // ek message max 100 KB (bade message se server na atke)
 });
 
 // Browser me server URL kholo to ye dikhega — server zinda hai ya nahi check karne ke liye
-app.get("/", (req, res) => res.send("Saap Sidi server is running 🐍"));
+app.get("/", (req, res) => res.send("AI Games server is running 🎮"));
+
+// Server ki haalat: kitne log online, kitne room (browser me /status kholo)
+app.get("/status", (req, res) =>
+  res.json({
+    online: io.engine.clientsCount,
+    maxPlayers: MAX_PLAYERS,
+    rooms: Object.keys(rooms).length,
+    rannBhoomiRooms: rbRooms.size,
+    maxRooms: MAX_ROOMS,
+    full: io.engine.clientsCount > MAX_PLAYERS,
+  })
+);
 
 /* ============================================================================
  * 2. EVENT NAMES (app me yahi naam SocketEvents.kt me hain)
@@ -72,6 +106,10 @@ const E = {
   // snake run mode (naya app)
   TURN_RESULT: "turn_result", // server ne poori turn khel di: dice + events + nayi state
   PLAYER_LEFT: "player_left", // game ke beech koi player chala gaya
+
+  // server ki limit (NAYA) — app ke AigServer.kt me bhi yahi naam
+  SERVER_OK: "server_ok", // jud gaye, sab theek
+  SERVER_FULL: "server_full", // limit poori — popup dikhao
 };
 
 const MODE_CLASSIC = "classic";
@@ -440,9 +478,63 @@ function removePlayer(room, socketId) {
 io.on("connection", (socket) => {
   console.log("🔗 Connected:", socket.id);
 
+  /* ---------- LIMIT CHECK (NAYA) ----------
+   * Limit se zyada log -> "server_full" bhejo aur thodi der baad connection kaat do
+   * (thodi der isliye taaki message phone tak pahunch jaye). Warna "server_ok".
+   */
+  const online = io.engine.clientsCount;
+  if (online > MAX_PLAYERS) {
+    console.log(`⛔ Server full (${online}/${MAX_PLAYERS}) -> ${socket.id}`);
+    socket.emit(E.SERVER_FULL, {
+      reason: "players",
+      message: "Abhi bahut saare log khel rahe hain aur server ki limit poori ho gayi hai. Thodi der baad dobara try karo.",
+      online,
+      limit: MAX_PLAYERS,
+    });
+    setTimeout(() => socket.disconnect(true), 500);
+    return; // is phone ke liye koi event handler nahi lagega
+  }
+  socket.emit(E.SERVER_OK, { online, limit: MAX_PLAYERS });
+
+  /* ---------- SPAM SE BACHAV (NAYA) ----------
+   * Ek phone 1 second me MAX_EVENTS_PER_SEC se zyada message bheje to baaki chhod do.
+   */
+  let windowStart = Date.now();
+  let eventsInWindow = 0;
+  let rbPacketsInWindow = 0; // Rann Bhoomi game packets have their own (bigger) budget
+  socket.use((packet, next) => {
+    const now = Date.now();
+    if (now - windowStart > 1000) {
+      windowStart = now;
+      eventsInWindow = 0;
+      rbPacketsInWindow = 0;
+    }
+    if (packet[0] === RB.PKT) {
+      if (++rbPacketsInWindow > RB_MAX_PKTS_PER_SEC) return; // too many game packets: drop
+      return next();
+    }
+    if (++eventsInWindow > MAX_EVENTS_PER_SEC) return; // chup-chaap chhod do
+    next();
+  });
+
+  /* ---------- RANN BHOOMI online relay (section 9) ---------- */
+  attachRannBhoomi(socket);
+
   /* ---------- CREATE ROOM ---------- */
   socket.on(E.CREATE_ROOM, (raw) => {
     const data = readPayload(raw);
+
+    // rooms ki limit (NAYA) — Rann Bhoomi rooms count too
+    if (Object.keys(rooms).length + rbRooms.size >= MAX_ROOMS) {
+      console.log(`⛔ Rooms full (${MAX_ROOMS})`);
+      return socket.emit(E.SERVER_FULL, {
+        reason: "rooms",
+        message: "Abhi saare rooms bhare hue hain. Kisi aur ke room me join karo ya thodi der baad try karo.",
+        online: io.engine.clientsCount,
+        limit: MAX_ROOMS,
+      });
+    }
+
     const maxPlayers = Number(data.maxPlayers);
     if (![2, 3, 4].includes(maxPlayers)) return socket.emit(E.ERROR_MESSAGE, "Invalid player size");
 
@@ -654,6 +746,187 @@ io.on("connection", (socket) => {
     emitRoomList();
   });
 });
+
+/* ============================================================================
+ * 9. RANN BHOOMI — online room relay (jetpack shooter, app: rannbhoomi/game/RbLink.kt)
+ *
+ *  The game itself runs on the HOST phone. This server only:
+ *   - makes rooms with a short code (e.g. "K7M2Q") and lists the open ones,
+ *   - forwards binary game packets host <-> clients (no game logic here),
+ *   - tells the host when a client leaves, and the clients when the host leaves (room closes).
+ *
+ *  Peer ids inside a room: host = 0, clients = 1, 2, 3...
+ *
+ *  Events (phone -> server):
+ *    rb_create { name, proto, map, mode }      -> rb_created { code }   (or server_full { reason: "rooms" })
+ *    rb_info   { players, map, mode, phase }   host updates its room card in the list
+ *    rb_list                                   -> rb_rooms [ { code, name, players, max, map, mode, phase, proto } ]
+ *    rb_join   { code, proto }                 -> rb_joined { code, peer } | rb_join_failed "message"
+ *    rb_pkt    (to, bytes)                     host: to = peer id or [ids]. client: always goes to the host.
+ *    rb_leave                                  leave / close my room
+ *    rb_ping   (x, ack)                        ack(x) right away (phone measures its ping)
+ *  Events (server -> phone):
+ *    rb_pkt (from, bytes)   rb_peer_left (peer) -> host   rb_closed -> clients
+ * ========================================================================== */
+const RB = {
+  CREATE: "rb_create",
+  CREATED: "rb_created",
+  INFO: "rb_info",
+  LIST: "rb_list",
+  ROOMS: "rb_rooms",
+  JOIN: "rb_join",
+  JOINED: "rb_joined",
+  JOIN_FAILED: "rb_join_failed",
+  PKT: "rb_pkt",
+  PEER_LEFT: "rb_peer_left",
+  CLOSED: "rb_closed",
+  LEAVE: "rb_leave",
+  PING: "rb_ping",
+};
+const RB_ROOM_MAX = 8; // players per room (host included), same as the app
+const RB_MAX_PKTS_PER_SEC = Number(process.env.RB_MAX_PKTS_PER_SEC) || 150; // per phone
+const RB_MAX_PKT_BYTES = 4096;
+const RB_CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // no 0/O, 1/I/L
+// packet type byte (2nd byte) of snapshots (6) and inputs (5): a newer one replaces them, so they may be dropped
+// on a slow connection instead of queueing up (keeps the delay low)
+const RB_LOSSY_TYPES = new Set([5, 6]);
+
+/** code -> { code, name, proto, map, mode, phase, humans, hostId, peers: Map<peerId, socketId>, nextPeer } */
+const rbRooms = new Map();
+
+function rbNewCode() {
+  let code;
+  do {
+    code = "";
+    for (let i = 0; i < 5; i++) code += RB_CODE_CHARS[Math.floor(Math.random() * RB_CODE_CHARS.length)];
+  } while (rbRooms.has(code));
+  return code;
+}
+
+const rbInt = (v, lo, hi, def) => {
+  const n = Number(v);
+  return Number.isInteger(n) && n >= lo && n <= hi ? n : def;
+};
+
+function rbRoomList() {
+  return [...rbRooms.values()].map((r) => ({
+    code: r.code,
+    name: r.name,
+    players: r.peers.size + 1,
+    max: RB_ROOM_MAX,
+    map: r.map,
+    mode: r.mode,
+    phase: r.phase,
+    proto: r.proto,
+  }));
+}
+
+/** This phone leaves its Rann Bhoomi room (host leaving closes the room for everyone). */
+function rbLeave(socket) {
+  const st = socket.data.rb;
+  if (!st) return;
+  socket.data.rb = null;
+  const room = rbRooms.get(st.code);
+  if (!room) return;
+  if (st.peer === 0) {
+    rbRooms.delete(room.code);
+    room.peers.forEach((sid) => {
+      const s = io.sockets.sockets.get(sid);
+      if (s) {
+        s.data.rb = null;
+        s.emit(RB.CLOSED);
+      }
+    });
+    console.log(`🔴 RB room closed: ${room.code}`);
+  } else {
+    room.peers.delete(st.peer);
+    io.sockets.sockets.get(room.hostId)?.emit(RB.PEER_LEFT, st.peer);
+  }
+}
+
+function attachRannBhoomi(socket) {
+  socket.on(RB.CREATE, (raw) => {
+    const data = readPayload(raw);
+    rbLeave(socket);
+    if (Object.keys(rooms).length + rbRooms.size >= MAX_ROOMS) {
+      return socket.emit(E.SERVER_FULL, {
+        reason: "rooms",
+        message: "All online rooms are busy right now. Join a friend's room or try again soon.",
+        online: io.engine.clientsCount,
+        limit: MAX_ROOMS,
+      });
+    }
+    const code = rbNewCode();
+    rbRooms.set(code, {
+      code,
+      name: String(data.name || "Player").slice(0, 16),
+      proto: rbInt(data.proto, 0, 1000, 0),
+      map: rbInt(data.map, 0, 255, 0),
+      mode: rbInt(data.mode, 0, 255, 0),
+      phase: 0,
+      hostId: socket.id,
+      peers: new Map(),
+      nextPeer: 1,
+    });
+    socket.data.rb = { code, peer: 0 };
+    console.log(`🟢 RB room created: ${code}`);
+    socket.emit(RB.CREATED, { code });
+  });
+
+  socket.on(RB.INFO, (raw) => {
+    const st = socket.data.rb;
+    const room = st && st.peer === 0 ? rbRooms.get(st.code) : null;
+    if (!room) return;
+    const d = readPayload(raw);
+    room.map = rbInt(d.map, 0, 255, room.map);
+    room.mode = rbInt(d.mode, 0, 255, room.mode);
+    room.phase = rbInt(d.phase, 0, 255, room.phase);
+  });
+
+  socket.on(RB.LIST, () => socket.emit(RB.ROOMS, rbRoomList()));
+
+  socket.on(RB.JOIN, (raw) => {
+    const d = readPayload(raw);
+    const code = String(d.code || "").trim().toUpperCase();
+    const room = rbRooms.get(code);
+    if (!room) return socket.emit(RB.JOIN_FAILED, "No room with this code. Check the code with your friend.");
+    if (room.hostId === socket.id) return socket.emit(RB.JOIN_FAILED, "This is your own room.");
+    if (room.proto !== rbInt(d.proto, 0, 1000, -1))
+      return socket.emit(RB.JOIN_FAILED, "Different app version. Both players need the latest update of the app.");
+    if (room.peers.size + 1 >= RB_ROOM_MAX) return socket.emit(RB.JOIN_FAILED, `Room is full (${RB_ROOM_MAX} players).`);
+    rbLeave(socket);
+    const peer = room.nextPeer++;
+    room.peers.set(peer, socket.id);
+    socket.data.rb = { code, peer };
+    console.log(`👤 RB peer ${peer} joined ${code}`);
+    socket.emit(RB.JOINED, { code, peer });
+  });
+
+  // binary game packet: just pass it on
+  socket.on(RB.PKT, (to, data) => {
+    const st = socket.data.rb;
+    if (!st || !Buffer.isBuffer(data) || data.length < 2 || data.length > RB_MAX_PKT_BYTES) return;
+    const room = rbRooms.get(st.code);
+    if (!room) return;
+    const lossy = RB_LOSSY_TYPES.has(data[1]);
+    const sendTo = (sid) => {
+      const s = sid && io.sockets.sockets.get(sid);
+      if (!s) return;
+      (lossy ? s.volatile : s).emit(RB.PKT, st.peer, data);
+    };
+    if (st.peer !== 0) return sendTo(room.hostId); // client -> host
+    const ids = Array.isArray(to) ? to.slice(0, RB_ROOM_MAX) : [to];
+    ids.forEach((id) => sendTo(room.peers.get(Number(id))));
+  });
+
+  socket.on(RB.LEAVE, () => rbLeave(socket));
+
+  socket.on(RB.PING, (x, ack) => {
+    if (typeof ack === "function") ack(x);
+  });
+
+  socket.on("disconnect", () => rbLeave(socket));
+}
 
 /* ============================================================================
  * 8. START SERVER — Render apna PORT deta hai, local pe 3000
