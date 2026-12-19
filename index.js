@@ -66,6 +66,7 @@ app.get("/status", (req, res) =>
     maxPlayers: MAX_PLAYERS,
     rooms: Object.keys(rooms).length,
     rannBhoomiRooms: rbRooms.size,
+    gameRooms: gzRooms.size,
     maxRooms: MAX_ROOMS,
     full: io.engine.clientsCount > MAX_PLAYERS,
   })
@@ -520,12 +521,15 @@ io.on("connection", (socket) => {
   /* ---------- RANN BHOOMI online relay (section 9) ---------- */
   attachRannBhoomi(socket);
 
+  /* ---------- GAME ROOMS: Ludo & Carrom online (section 10) ---------- */
+  attachGameRooms(socket);
+
   /* ---------- CREATE ROOM ---------- */
   socket.on(E.CREATE_ROOM, (raw) => {
     const data = readPayload(raw);
 
     // rooms ki limit (NAYA) — Rann Bhoomi rooms count too
-    if (Object.keys(rooms).length + rbRooms.size >= MAX_ROOMS) {
+    if (Object.keys(rooms).length + rbRooms.size + gzRooms.size >= MAX_ROOMS) {
       console.log(`⛔ Rooms full (${MAX_ROOMS})`);
       return socket.emit(E.SERVER_FULL, {
         reason: "rooms",
@@ -727,20 +731,28 @@ io.on("connection", (socket) => {
     io.to(roomId).emit(E.SYNC_POSITIONS, { positions: room.players.map((pl) => pl.pos) });
   });
 
-  /* ---------- VOICE CHAT (Saap Sidi Online) ----------
+  /* ---------- VOICE CHAT (Saap Sidi, Ludo, Carrom online) ----------
    * The voice goes phone-to-phone (WebRTC). The server only passes the small setup messages
    * (offer / answer / ready / bye) between two players of the SAME room.
-   * App: aigames/saapsidi/net/SsVoice.kt
+   * App: aigames/net/AigVoice.kt
    */
   socket.on("voice_signal", (raw) => {
     const { to, data } = readPayload(raw);
     if (typeof to !== "string" || !data || typeof data !== "object") return;
     if (JSON.stringify(data).length > 20000) return; // an offer is ~3 KB
-    const together = Object.values(rooms).some(
-      (r) => r.players.some((pl) => pl.id === socket.id) && r.players.some((pl) => pl.id === to)
-    );
-    if (!together) return;
+    if (!sameRoom(socket.id, to)) return;
     io.to(to).emit("voice_signal", { from: socket.id, data });
+  });
+
+  /* ---------- QUICK CHAT (Saap Sidi Online) ----------
+   * { roomId, i } -> the others in the room get { from, name, i } (i = number of a preset English message)
+   */
+  socket.on("quick_chat", (raw) => {
+    const { roomId, i } = readPayload(raw);
+    const room = rooms[roomId];
+    const me = room && room.players.find((pl) => pl.id === socket.id);
+    if (!me || !Number.isInteger(i) || i < 0 || i > 99) return;
+    socket.to(roomId).emit("quick_chat", { from: socket.id, name: me.name, i });
   });
 
   /* ---------- LEAVE ROOM (back button / exit) ---------- */
@@ -864,7 +876,7 @@ function attachRannBhoomi(socket) {
   socket.on(RB.CREATE, (raw) => {
     const data = readPayload(raw);
     rbLeave(socket);
-    if (Object.keys(rooms).length + rbRooms.size >= MAX_ROOMS) {
+    if (Object.keys(rooms).length + rbRooms.size + gzRooms.size >= MAX_ROOMS) {
       return socket.emit(E.SERVER_FULL, {
         reason: "rooms",
         message: "All online rooms are busy right now. Join a friend's room or try again soon.",
@@ -942,6 +954,167 @@ function attachRannBhoomi(socket) {
   });
 
   socket.on("disconnect", () => rbLeave(socket));
+}
+
+
+/* ============================================================================
+ * 10. GAME ROOMS — Ludo & Carrom online (app: aigames/net/AigRoom.kt)
+ *
+ *  The game runs on the HOST phone (the one who made the room). This server only:
+ *   - makes rooms with a short code and lists the open ones (per game),
+ *   - passes small JSON game messages between the players of a room,
+ *   - quick chat (preset messages) and voice chat setup (see "voice_signal").
+ *
+ *  Events (phone -> server):
+ *    gz_create { game, name, max, info, playerName } -> gz_room {...}   (or server_full { reason: "rooms" })
+ *    gz_list   { game }                              -> gz_rooms [ { code, name, players, max, info } ]
+ *    gz_join   { code, playerName }                  -> gz_room {...} to everyone | gz_join_failed "message"
+ *    gz_start                                        host only -> gz_started { players } to everyone
+ *    gz_msg    { to?, data }                         to = socket id (one player) or none (everyone else)
+ *    gz_chat   { i }                                 quick chat message number -> gz_chat { from, name, i } to the others
+ *    gz_leave                                        leave my room (host leaving closes it)
+ *  Events (server -> phone):
+ *    gz_room { code, game, name, max, info, hostId, players:[{id,name}], started }
+ *    gz_msg { from, data }   gz_left { id, name, players }   gz_closed
+ * ========================================================================== */
+const GZ_GAMES = new Set(["ludo", "carrom"]);
+const GZ_MAX_MSG = 8000; // characters of JSON per message
+
+/** code -> { code, game, name, max, info, hostId, players:[{id,name}], started } */
+const gzRooms = new Map();
+
+function gzNewCode() {
+  let code;
+  do {
+    code = "";
+    for (let i = 0; i < 5; i++) code += RB_CODE_CHARS[Math.floor(Math.random() * RB_CODE_CHARS.length)];
+  } while (gzRooms.has(code) || rbRooms.has(code));
+  return code;
+}
+
+function gzPublic(r) {
+  return { code: r.code, game: r.game, name: r.name, max: r.max, info: r.info, hostId: r.hostId, players: r.players, started: r.started };
+}
+
+function gzSendRoom(r) {
+  io.to("gz_" + r.code).emit("gz_room", gzPublic(r));
+}
+
+/** This phone leaves its game room. The host leaving closes the room for everyone. */
+function gzLeave(socket) {
+  const code = socket.data.gz;
+  if (!code) return;
+  socket.data.gz = null;
+  socket.leave("gz_" + code);
+  const r = gzRooms.get(code);
+  if (!r) return;
+  const me = r.players.find((p) => p.id === socket.id);
+  r.players = r.players.filter((p) => p.id !== socket.id);
+  if (r.hostId === socket.id || r.players.length === 0) {
+    gzRooms.delete(code);
+    io.to("gz_" + code).emit("gz_closed");
+    io.in("gz_" + code).socketsLeave("gz_" + code);
+    io.sockets.sockets.forEach((s) => { if (s.data.gz === code) s.data.gz = null; });
+    console.log(`🔴 Game room closed: ${code}`);
+    return;
+  }
+  io.to("gz_" + code).emit("gz_left", { id: socket.id, name: me ? me.name : "Player", players: r.players });
+  if (!r.started) gzSendRoom(r);
+}
+
+function attachGameRooms(socket) {
+  socket.on("gz_create", (raw) => {
+    const d = readPayload(raw);
+    if (!GZ_GAMES.has(d.game)) return;
+    if (Object.keys(rooms).length + rbRooms.size + gzRooms.size >= MAX_ROOMS) {
+      return socket.emit(E.SERVER_FULL, {
+        reason: "rooms",
+        message: "All rooms are full right now. Join someone else's room or try again in a little while.",
+        online: io.engine.clientsCount,
+        limit: MAX_ROOMS,
+      });
+    }
+    gzLeave(socket);
+    const code = gzNewCode();
+    const r = {
+      code,
+      game: d.game,
+      name: String(d.name || "Room").slice(0, 40),
+      max: rbInt(d.max, 2, 4, 2),
+      info: d.info && typeof d.info === "object" ? d.info : {},
+      hostId: socket.id,
+      players: [{ id: socket.id, name: String(d.playerName || "Player").slice(0, 20) }],
+      started: false,
+    };
+    gzRooms.set(code, r);
+    socket.data.gz = code;
+    socket.join("gz_" + code);
+    console.log(`🟢 Game room ${code} (${r.game})`);
+    gzSendRoom(r);
+  });
+
+  socket.on("gz_list", (raw) => {
+    const { game } = readPayload(raw);
+    socket.emit(
+      "gz_rooms",
+      [...gzRooms.values()]
+        .filter((r) => r.game === game && !r.started && r.players.length < r.max)
+        .map((r) => ({ code: r.code, name: r.name, players: r.players.length, max: r.max, info: r.info }))
+    );
+  });
+
+  socket.on("gz_join", (raw) => {
+    const d = readPayload(raw);
+    const r = gzRooms.get(String(d.code || "").toUpperCase());
+    if (!r) return socket.emit("gz_join_failed", "This room no longer exists.");
+    if (r.started) return socket.emit("gz_join_failed", "The game in this room has already started.");
+    if (r.players.length >= r.max) return socket.emit("gz_join_failed", "Room is full.");
+    if (r.players.some((p) => p.id === socket.id)) return;
+    gzLeave(socket);
+    r.players.push({ id: socket.id, name: String(d.playerName || "Player").slice(0, 20) });
+    socket.data.gz = r.code;
+    socket.join("gz_" + r.code);
+    gzSendRoom(r);
+  });
+
+  socket.on("gz_start", () => {
+    const r = gzRooms.get(socket.data.gz);
+    if (!r || r.hostId !== socket.id || r.started || r.players.length < 2) return;
+    r.started = true;
+    io.to("gz_" + r.code).emit("gz_started", { players: r.players });
+    console.log(`🎮 Game room ${r.code} started (${r.game}, ${r.players.length})`);
+  });
+
+  socket.on("gz_msg", (raw) => {
+    const d = readPayload(raw);
+    const r = gzRooms.get(socket.data.gz);
+    if (!r || !d.data || typeof d.data !== "object") return;
+    if (JSON.stringify(d.data).length > GZ_MAX_MSG) return;
+    const msg = { from: socket.id, data: d.data };
+    if (typeof d.to === "string" && d.to) {
+      if (r.players.some((p) => p.id === d.to)) io.to(d.to).emit("gz_msg", msg);
+    } else socket.to("gz_" + r.code).emit("gz_msg", msg);
+  });
+
+  socket.on("gz_chat", (raw) => {
+    const { i } = readPayload(raw);
+    const r = gzRooms.get(socket.data.gz);
+    const me = r && r.players.find((p) => p.id === socket.id);
+    if (!me || !Number.isInteger(i) || i < 0 || i > 99) return;
+    socket.to("gz_" + r.code).emit("gz_chat", { from: socket.id, name: me.name, i });
+  });
+
+  socket.on("gz_leave", () => gzLeave(socket));
+  socket.on("disconnect", () => gzLeave(socket));
+}
+
+/** Are these two sockets in the same room (any game)? Used by voice chat. */
+function sameRoom(a, b) {
+  if (Object.values(rooms).some((r) => r.players.some((p) => p.id === a) && r.players.some((p) => p.id === b))) return true;
+  for (const r of gzRooms.values()) {
+    if (r.players.some((p) => p.id === a) && r.players.some((p) => p.id === b)) return true;
+  }
+  return false;
 }
 
 /* ============================================================================
